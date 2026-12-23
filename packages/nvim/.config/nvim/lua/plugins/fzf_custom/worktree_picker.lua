@@ -1,11 +1,13 @@
 -- ~/.config/nvim/lua/worktree_picker.lua
--- Neovim 0.10+, fzf-lua, Git, tmux and Bash/Zsh.
--- A worktree is a tmux workspace. This module NEVER remaps editor buffers,
--- changes Neovim's cwd, saves/stashes edits, or terminates an existing session.
+-- Neovim 0.10+, fzf-lua and Git. tmux (with Bash/Zsh) is optional.
+-- Inside tmux, a worktree is a tmux workspace opened by work().
+-- Otherwise, opening one shows its root in the current window and :cd's there.
+-- This module NEVER remaps editor buffers, saves/stashes edits, or terminates
+-- an existing session.
 local M = {}
 local api, fn, uv = vim.api, vim.fn, vim.uv
 local config = {
-  shell = nil,         -- defaults to $SHELL
+  shell = nil,         -- tmux only; defaults to $SHELL
   work_file = vim.fn.expand((vim.env.XDG_CONFIG_HOME or "~/.config") .. "/bash/scripts/work.sh"),
   worktrees_dir = nil, -- defaults to <primary-parent>/.worktrees/<repo>
 }
@@ -81,12 +83,16 @@ local function resolve(ctx, path)
   end
   fail("The target is not a worktree of this repository.")
 end
+local function in_tmux()
+  return (vim.env.TMUX or "") ~= "" and (vim.env.TMUX_PANE or "") ~= ""
+end
 local function sessions()
   local by_path = {}
+  if fn.executable("tmux") ~= 1 then return by_path end
   local result = run({ "tmux", "list-sessions", "-F", "#{session_id}" })
   if result.code ~= 0 then
     -- When inside tmux, failure is not equivalent to 'no running workspaces'.
-    if vim.env.TMUX then fail("Cannot inspect tmux sessions; refusing to guess.") end
+    if in_tmux() then fail("Cannot inspect tmux sessions; refusing to guess.") end
     return by_path
   end
   for id in result.stdout:gmatch("[^\n]+") do
@@ -125,7 +131,12 @@ local function quote(text)
 end
 local function preview_command(tree, session)
   if not tree then return "printf ''" end
-  local header = display(tree.path) .. "\n" .. (session and "tmux: " .. display(session.name) or "tmux: not started")
+  local header = display(tree.path)
+  if session then
+    header = header .. "\ntmux: " .. display(session.name)
+  elseif in_tmux() then
+    header = header .. "\ntmux: not started"
+  end
   local g = "git --no-pager -C " .. quote(tree.path) .. " -c color.ui=always "
   return "printf '%s\\n\\n' " .. quote(header)
       .. "; " .. g .. "status --short --branch"
@@ -133,7 +144,45 @@ local function preview_command(tree, session)
       .. "; printf '\\n'; " .. g .. "log -6 --color=always --format='%C(yellow)%h%Creset %s %C(dim white)(%cr)%Creset'"
 end
 
----Open or reuse a tmux workspace. Unsaved editor buffers stay untouched.
+-- Show the worktree root (Oil/netrw) in this window, then make it the cwd.
+-- Editing first means a refused :edit leaves the cwd unchanged.
+local function open_here(tree)
+  vim.cmd.edit(fn.fnameescape(tree.path))
+  vim.cmd.cd(fn.fnameescape(tree.path))
+end
+
+-- Open or reuse the worktree's tmux session through work().
+local function open_tmux(tree)
+  if tree.path:find("[\n\r\t]") then fail("Tabs/newlines in worktree paths are not supported by work().") end
+  local shell = config.shell or vim.env.SHELL or "/bin/bash"
+  local shell_name = vim.fs.basename(shell)
+  if shell_name ~= "bash" and shell_name ~= "zsh" then
+    fail("Configure shell = '/bin/bash' or '/bin/zsh'; the supplied work() uses Bash/Zsh syntax.")
+  end
+  local command = 'cd -- "$WORKTREE_TARGET" && work'
+  local env = { WORKTREE_TARGET = tree.path }
+  if config.work_file then
+    if fn.filereadable(config.work_file) ~= 1 then fail("Install the updated work function at " .. config.work_file) end
+    env.WORK_FUNCTION_FILE = config.work_file
+    command = 'source "$WORK_FUNCTION_FILE" && ' .. command
+  end
+  local client = checked({ "tmux", "display-message", "-p", "-t", vim.env.TMUX_PANE, "#{client_name}" }):gsub("\n$", "")
+  if client == "" then fail("No attached tmux client could be found for this Neovim pane.") end
+  env.WORK_TMUX_CLIENT = client
+  opening = true
+  vim.system({ shell, "-ic", command }, { env = env, text = true, timeout = 20000 }, function(result)
+    vim.schedule(function()
+      opening = false
+      if result.code ~= 0 then
+        notify("work failed:\n" .. vim.trim((result.stderr or "") .. "\n" .. (result.stdout or "")),
+          vim.log.levels.ERROR)
+      end
+    end)
+  end)
+end
+
+---Open a worktree: its tmux workspace inside tmux, otherwise its root in this
+---window. Unsaved editor buffers stay untouched.
 ---@param path string
 ---@return boolean started
 function M.open(path)
@@ -142,37 +191,9 @@ function M.open(path)
   end
   local ok, err = pcall(function()
     if type(path) ~= "string" or path == "" then fail("A worktree path is required.") end
-    if not vim.env.TMUX or not vim.env.TMUX_PANE then
-      fail("Start this Neovim inside tmux first (run work from your terminal).")
-    end
     local tree = resolve(context(), path)
     if fn.isdirectory(tree.path) ~= 1 then fail("The worktree directory is missing.") end
-    if tree.path:find("[\n\r\t]") then fail("Tabs/newlines in worktree paths are not supported by work().") end
-    local shell = config.shell or vim.env.SHELL or "/bin/bash"
-    local shell_name = vim.fs.basename(shell)
-    if shell_name ~= "bash" and shell_name ~= "zsh" then
-      fail("Configure shell = '/bin/bash' or '/bin/zsh'; the supplied work() uses Bash/Zsh syntax.")
-    end
-    local command = 'cd -- "$WORKTREE_TARGET" && work'
-    local env = { WORKTREE_TARGET = tree.path }
-    if config.work_file then
-      if fn.filereadable(config.work_file) ~= 1 then fail("Install the updated work function at " .. config.work_file) end
-      env.WORK_FUNCTION_FILE = config.work_file
-      command = 'source "$WORK_FUNCTION_FILE" && ' .. command
-    end
-    local client = checked({ "tmux", "display-message", "-p", "-t", vim.env.TMUX_PANE, "#{client_name}" }):gsub("\n$", "")
-    if client == "" then fail("No attached tmux client could be found for this Neovim pane.") end
-    env.WORK_TMUX_CLIENT = client
-    opening = true
-    vim.system({ shell, "-ic", command }, { env = env, text = true, timeout = 20000 }, function(result)
-      vim.schedule(function()
-        opening = false
-        if result.code ~= 0 then
-          notify("work failed:\n" .. vim.trim((result.stderr or "") .. "\n" .. (result.stdout or "")),
-            vim.log.levels.ERROR)
-        end
-      end)
-    end)
+    if in_tmux() then open_tmux(tree) else open_here(tree) end
   end)
   if not ok then
     opening = false; notify(tostring(err), vim.log.levels.ERROR)
@@ -180,7 +201,7 @@ function M.open(path)
   return ok
 end
 
-M.switch = M.open -- compatibility with existing mappings; no editor switching.
+M.switch = M.open -- compatibility with existing mappings.
 
 local function assert_removable(ctx, tree)
   if tree.path == ctx.root then fail("Cannot remove the current worktree.") end
@@ -192,12 +213,27 @@ local function assert_removable(ctx, tree)
   local running = sessions()[tree.path]
   if running then fail("Close this workspace normally first: " .. running.name .. ". No sessions will be killed.") end
   -- Also catch shells/editors in worktrees belonging to manually named sessions.
-  local pane_paths = checked({ "tmux", "list-panes", "-a", "-F", "#{pane_current_path}" })
-  for path in pane_paths:gmatch("[^\n]+") do
-    if inside(normalize(path), tree.path) then fail("A tmux pane is still using this worktree.") end
+  if fn.executable("tmux") == 1 then
+    local panes = run({ "tmux", "list-panes", "-a", "-F", "#{pane_current_path}" })
+    if panes.code ~= 0 and in_tmux() then fail("Cannot inspect tmux panes; refusing to guess.") end
+    -- Outside tmux, failure normally just means that no server is running.
+    for path in (panes.code == 0 and panes.stdout or ""):gmatch("[^\n]+") do
+      if inside(normalize(path), tree.path) then fail("A tmux pane is still using this worktree.") end
+    end
+  end
+  -- Other windows/tabs and :terminal jobs can outlive a switch to another worktree.
+  for _, win in ipairs(api.nvim_list_wins()) do
+    local tab, nr = unpack(fn.win_id2tabwin(win))
+    if inside(normalize(fn.getcwd(nr, tab)), tree.path) then fail("A Neovim window's working directory is in this worktree.") end
   end
   for _, buf in ipairs(api.nvim_list_bufs()) do
     local name = api.nvim_buf_get_name(buf)
+    local term_cwd = vim.bo[buf].buftype == "terminal" and name:match("^term://(.-)//")
+    if term_cwd and inside(normalize(fn.fnamemodify(term_cwd, ":p")), tree.path) then
+      fail("A terminal buffer still belongs to this worktree; close it first.")
+    end
+    -- Directory buffers, e.g. the root opened by open_here().
+    name = name:gsub("^oil://", "")
     if name ~= "" and inside(normalize(name), tree.path)
         and (vim.bo[buf].modified or #fn.win_findbuf(buf) > 0) then
       fail("A modified or displayed buffer still uses this worktree: " .. display(name))
@@ -284,7 +320,7 @@ function M.pick()
   for _, tree in ipairs(ctx.trees) do
     if not tree.bare then
       choices[#choices + 1] = tree
-      local marker, group, fallback = "new", "Comment", "90"
+      local marker, group, fallback = in_tmux() and "new" or "", "Comment", "90"
       if running[tree.path] then marker, group, fallback = "open", "DiagnosticOk", "32" end
       if tree.path == ctx.root then marker, group, fallback = "here", "Special", "36" end
       if fn.isdirectory(tree.path) ~= 1 then marker, group, fallback = "missing", "DiagnosticError", "31" end
